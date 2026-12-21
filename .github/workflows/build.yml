@@ -1,0 +1,130 @@
+name: N30 Pro 25.12.7 Verified Build (v3)
+on:
+  workflow_dispatch:
+    inputs:
+      edition:
+        description: 'stable=USB and storage; enhanced=OpenClash Samba DDNSTO'
+        required: true
+        default: stable
+        type: choice
+        options:
+          - stable
+          - enhanced
+  push:
+    paths:
+      - '.github/workflows/n30pro.yml'
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    env:
+      EDITION: ${{ github.event.inputs.edition || 'stable' }}
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify all accompanying files before building
+        shell: bash
+        run: |
+          set -euo pipefail
+          for f in scripts/verify_board.py scripts/verify_config.py scripts/verify_build.py config/common.config config/enhanced.config; do
+            test -s "$f" || { echo "::error::Missing $f in repository root. Upload extracted ZIP contents, not the ZIP itself."; exit 1; }
+          done
+          python3 -m py_compile scripts/verify_board.py scripts/verify_config.py scripts/verify_build.py
+          echo "All required files are present."
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison gawk gettext git libncurses-dev libssl-dev python3 python3-setuptools rsync swig unzip zlib1g-dev file wget curl ccache jq xz-utils zstd libelf-dev
+
+      - name: Checkout official OpenWrt 25.12.7
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v25.12.7 https://github.com/openwrt/openwrt.git openwrt
+          git -C openwrt rev-parse HEAD | tee upstream-commit.txt
+
+      - name: Apply N30 Pro board adaptation, preserve upstream identity
+        run: |
+          set -euo pipefail
+          git clone --depth 1 https://github.com/liuyi-htu/Netcore-N30-Pro-patch-for-OpenWrt.git board-patch
+          ( cd openwrt && bash ../board-patch/scripts/apply-netcore-n30pro.sh ../board-patch )
+          python3 scripts/verify_board.py openwrt
+          git -C board-patch rev-parse HEAD | tee board-patch-commit.txt
+
+      - name: Integrate third-party packages for enhanced build
+        if: env.EDITION == 'enhanced'
+        run: |
+          set -euo pipefail
+          git clone --depth 1 --branch v0.48.002 https://github.com/vernesong/OpenClash.git vendor-openclash
+          git clone --depth 1 https://github.com/linkease/ddnsto-openwrt-package.git vendor-ddnsto
+          test -f vendor-openclash/luci-app-openclash/Makefile
+          test -f vendor-ddnsto/ddnsto/Makefile
+          test -f vendor-ddnsto/luci-app-ddnsto/Makefile
+          cp -a vendor-openclash/luci-app-openclash openwrt/package/
+          cp -a vendor-ddnsto/ddnsto openwrt/package/
+          cp -a vendor-ddnsto/luci-app-ddnsto openwrt/package/
+
+      - name: Install package feeds
+        run: |
+          set -euo pipefail
+          cd openwrt
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+
+      - name: Configure target and check requested packages
+        run: |
+          set -euo pipefail
+          cd openwrt
+          cp ../config/common.config .config
+          if [ "${EDITION}" = enhanced ]; then cat ../config/enhanced.config >> .config; fi
+          make defconfig
+          python3 ../scripts/verify_config.py .config "${EDITION}"
+
+      - name: Download sources
+        run: |
+          set -euo pipefail
+          cd openwrt
+          make download -j4 V=s
+          find dl -type f -size -1024c -print
+
+      - name: Compile firmware
+        run: |
+          set -euo pipefail
+          cd openwrt
+          make -j2 V=s
+
+      - name: Verify output and generate hashes
+        run: |
+          set -euo pipefail
+          python3 scripts/verify_build.py openwrt "${EDITION}"
+
+      - name: Upload verified candidate firmware
+        uses: actions/upload-artifact@v4
+        with:
+          name: n30pro-${{ env.EDITION }}-25.12.7-UNTESTED
+          path: |
+            openwrt/bin/targets/mediatek/filogic/*netcore_n30*sysupgrade.itb
+            openwrt/bin/targets/mediatek/filogic/*netcore_n30*.manifest
+            openwrt/bin/targets/mediatek/filogic/SHA256SUMS
+            openwrt/bin/targets/mediatek/filogic/validation.json
+            upstream-commit.txt
+            board-patch-commit.txt
+          if-no-files-found: error
+          retention-days: 14
+
+      - name: Upload troubleshooting files on failure
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: n30pro-debug-${{ github.run_number }}
+          path: |
+            openwrt/.config
+            openwrt/bin/targets/mediatek/filogic/*.manifest
+            upstream-commit.txt
+            board-patch-commit.txt
+          if-no-files-found: ignore
