@@ -1,0 +1,77 @@
+name: Netcore N30 Pro Research Build
+on:
+  workflow_dispatch:
+    inputs:
+      profile:
+        description: 'stable or enhanced'
+        required: true
+        type: choice
+        options: [stable, enhanced]
+        default: stable
+permissions:
+  contents: read
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 360
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install prerequisites
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y build-essential clang flex bison g++ gawk gcc-multilib gettext git libncurses-dev libssl-dev python3 python3-pyelftools python3-setuptools rsync unzip zlib1g-dev file wget curl subversion swig time qemu-utils libelf-dev libzstd-dev zstd device-tree-compiler u-boot-tools ccache
+      - name: Obtain pinned OpenWrt
+        run: |
+          git clone --depth 1 --branch v25.12.7 https://github.com/openwrt/openwrt.git openwrt
+          git -C openwrt describe --tags --exact-match | grep -Fx 'v25.12.7'
+      - name: Apply pinned Netcore N30 Pro board adaptation
+        run: |
+          git clone https://github.com/liuyi-htu/Netcore-N30-Pro-patch-for-OpenWrt.git board-ref
+          git -C board-ref checkout --detach f8be85f26ce88f435389a112d9196a8159503ff2
+          cd openwrt
+          bash ../board-ref/scripts/apply-netcore-n30pro.sh ../board-ref
+          python3 ../scripts/verify_board.py .
+      - name: Install feeds
+        working-directory: openwrt
+        run: |
+          ./scripts/feeds update -a
+          ./scripts/feeds install -a
+      - name: Add third-party sources (enhanced only)
+        if: inputs.profile == 'enhanced'
+        run: |
+          git clone --depth 1 --branch v0.48.002 https://github.com/vernesong/OpenClash.git /tmp/openclash
+          cp -a /tmp/openclash/luci-app-openclash openwrt/package/luci-app-openclash
+          git clone --depth 1 https://github.com/linkease/ddnsto-openwrt-package.git /tmp/ddnsto
+          cp -a /tmp/ddnsto/ddnsto openwrt/package/ddnsto
+          cp -a /tmp/ddnsto/luci-app-ddnsto openwrt/package/luci-app-ddnsto
+      - name: Generate resolved configuration
+        run: |
+          cat config/common.config > openwrt/.config
+          if [ '${{ inputs.profile }}' = enhanced ]; then cat config/enhanced.config >> openwrt/.config; fi
+          cd openwrt
+          make defconfig
+          python3 ../scripts/verify_config.py .config '${{ inputs.profile }}'
+      - name: Download sources
+        working-directory: openwrt
+        run: make download -j4 V=s
+      - name: Build selected firmware
+        working-directory: openwrt
+        run: make -j"$(nproc)" V=s
+      - name: Verify finished image and manifest
+        run: python3 scripts/verify_build.py openwrt '${{ inputs.profile }}'
+      - name: Upload verified image only
+        uses: actions/upload-artifact@v4
+        with:
+          name: NETCORE-N30PRO-${{ inputs.profile }}-RESEARCH-NOT-FLASH-READY
+          path: |
+            release/*
+          if-no-files-found: error
+      - name: Diagnostic config if build failed
+        if: failure()
+        uses: actions/upload-artifact@v4
+        with:
+          name: diagnosis-${{ inputs.profile }}
+          path: |
+            openwrt/.config
+            openwrt/bin/targets/mediatek/filogic/*.manifest
+          if-no-files-found: ignore
